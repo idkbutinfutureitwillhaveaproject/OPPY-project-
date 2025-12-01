@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+import os
+import numpy as np
+from scipy.io import wavfile
+import pretty_midi
+from pathlib import Path
+import sys
+
+# =================================================================
+# PROJECT: OPPY (YAMAHA YMF718 FM EMULATOR)
+# V3.1: Aggressive FM + Clean Effects + Special Preset for Bells/Percussion
+# =================================================================
+
+class SimpleYMF718Emulator:
+    def __init__(self, sample_rate=49716):
+        self.sample_rate = sample_rate
+        
+    def _opl_envelope(self, num_samples, operator, note_duration, release_duration):
+        """Improved ADSR envelope with Release handling"""
+        if num_samples <= 0: return np.array([])
+        envelope = np.ones(num_samples)
+        attack_time = operator.get('attack', 0.05)
+        decay_time = operator.get('decay', 0.3)
+        sustain_level = operator.get('sustain', 0.7)
+        attack_samples = min(int(attack_time * self.sample_rate), num_samples)
+        decay_samples = min(int(decay_time * self.sample_rate), num_samples - attack_samples)
+        
+        if attack_samples > 0:
+            attack_env = 1 - np.exp(-10 * np.linspace(0, 1, attack_samples))
+            envelope[:attack_samples] = attack_env
+            
+        decay_start = attack_samples
+        decay_end = decay_start + decay_samples
+        if decay_start < decay_end:
+            decay_range = decay_end - decay_start
+            start_val = envelope[decay_start - 1] if decay_start > 0 else 1.0
+            decay_env = sustain_level + (start_val - sustain_level) * np.exp(-6 * np.linspace(0, 1, decay_range))
+            envelope[decay_start:decay_end] = decay_env
+            
+        sustain_start = decay_end
+        if sustain_start < num_samples:
+            envelope[sustain_start:] = sustain_level
+            
+        release_samples = int(release_duration * self.sample_rate)
+        if release_samples > 0:
+            release_start = max(0, num_samples - release_samples)
+            if release_start < num_samples:
+                start_val = envelope[release_start] 
+                release_samples_actual = num_samples - release_start
+                release_env = start_val * np.exp(-8 * np.linspace(0, 1, release_samples_actual))
+                envelope[release_start:] = release_env
+                
+        return envelope
+    
+    def _generate_waveform(self, wave_type, frequency, duration, phase=0):
+        """Oscillator generation with 8 OPL3 waveform approximations"""
+        num_samples = int(duration * self.sample_rate)
+        if num_samples <= 0: return np.array([])
+        t = np.linspace(0, duration, num_samples, endpoint=False, dtype=np.float64)
+        f_base = frequency 
+        phi = 2 * np.pi * f_base * t + phase
+        
+        if wave_type == 'sine':
+            return np.sin(phi)
+        elif wave_type == 'half_sine':
+            return np.abs(np.sin(phi)) * 2 - 1
+        elif wave_type == 'pulse_sine':
+            wave = np.sin(phi)
+            return np.where(wave > 0, 1.0, -0.7)
+        elif wave_type == 'sawtooth':
+            return 2 * (t * f_base % 1) - 1
+        elif wave_type == 'triangle':
+            t_mod = t * f_base % 1
+            return 4 * np.abs(t_mod - 0.5) - 1
+        elif wave_type == 'half_saw':
+            wave = np.sin(phi)
+            rectified_sine = np.abs(wave)
+            return (rectified_sine + wave) / 2 - 0.5
+        elif wave_type == 'saw_pulse':
+            wave = np.sin(phi) + np.sin(2 * phi) * 0.5
+            return np.tanh(wave * 2) 
+        elif wave_type == 'bass_saw':
+            wave = 2 * (t * f_base % 1) - 1
+            return np.where(wave > 0.5, 1.0, np.where(wave < -0.5, -1.0, wave * 2))
+        else:
+            return np.sin(phi)
+            
+    def _create_4op_preset(self, op1_params, op2_params, op3_params, op4_params, algorithm=6):
+        return {'type': '4op', 'op1': op1_params, 'op2': op2_params, 'op3': op3_params, 'op4': op4_params, 'algorithm': algorithm}
+    
+    def _create_2op_preset(self, op1_params, op2_params):
+        return {'type': '2op', 'op1': op1_params, 'op2': op2_params}
+    
+    def generate_4op_fm(self, freq, duration, params, velocity):
+        """4-Operator FM generation, with BOOSTED modulation depth"""
+        num_samples = int(duration * self.sample_rate)
+        if num_samples <= 0: return np.array([])
+        t = np.linspace(0, duration, num_samples, endpoint=False, dtype=np.float64)
+        f_base = freq 
+        
+        operators = {}
+        for i in range(1, 5):
+            op_key = f'op{i}'
+            p = params[op_key]
+            op_freq = f_base * p['multiplier']
+            op_env = self._opl_envelope(num_samples, p, duration, params[f'op4'].get('release', 0.8))
+            op_wave = self._generate_waveform(p['waveform'], op_freq, duration)
+            operators[op_key] = {'wave': op_wave, 'env': op_env, 'level': p['level'], 'output': op_wave * op_env * p['level']}
+        
+        algorithm = params.get('algorithm', 6)
+        
+        if algorithm == 6: # 1->2->3->4 (Cascading)
+            modulator1 = operators['op1']['output']
+            modulation_index1 = modulator1 * 5.0 * velocity # Boost
+            phase_mod1 = 2 * np.pi * f_base * params['op2']['multiplier'] * t + modulation_index1
+            operators['op2']['wave'] = self._generate_waveform(params['op2']['waveform'], f_base * params['op2']['multiplier'], duration, phase_mod1)
+            modulator2 = operators['op2']['wave'] * operators['op2']['env'] * params['op2']['level']
+            
+            modulation_index2 = modulator2 * 5.0 * velocity # Boost
+            phase_mod2 = 2 * np.pi * f_base * params['op3']['multiplier'] * t + modulation_index2
+            operators['op3']['wave'] = self._generate_waveform(params['op3']['waveform'], f_base * params['op3']['multiplier'], duration, phase_mod2)
+            modulator3 = operators['op3']['wave'] * operators['op3']['env'] * params['op3']['level']
+            
+            modulation_index3 = modulator3 * 5.0 * velocity # Boost
+            phase_mod_final = 2 * np.pi * f_base * params['op4']['multiplier'] * t + modulation_index3
+            carrier_wave = self._generate_waveform(params['op4']['waveform'], f_base * params['op4']['multiplier'], duration, phase_mod_final)
+            
+            output = carrier_wave * operators['op4']['env'] * params['op4']['level'] * velocity
+            
+        else: # Algorithm 1 (4 Carriers)
+            output = operators['op1']['output'] + operators['op2']['output'] + operators['op3']['output'] + operators['op4']['output']
+            output = output * velocity * 0.5 
+            
+        return output[:num_samples]
+
+    
+    def generate_2op_fm(self, freq, duration, op1_params, op2_params, velocity):
+        """2-Operator FM generation, with BOOSTED modulation depth"""
+        num_samples = int(duration * self.sample_rate)
+        if num_samples <= 0: return np.array([])
+        t = np.linspace(0, duration, num_samples, endpoint=False, dtype=np.float64)
+        release_duration = op2_params.get('release', 0.5) 
+        f_base = freq 
+        
+        op1_freq = f_base * op1_params['multiplier']
+        op1_env = self._opl_envelope(num_samples, op1_params, duration, release_duration)
+        op1_wave = self._generate_waveform(op1_params['waveform'], op1_freq, duration)
+        modulator = op1_wave * op1_env * op1_params['level']
+        
+        op2_freq = f_base * op2_params['multiplier']
+        modulation_index = modulator * 6.0 * velocity # Boost
+        phase_mod = 2 * np.pi * op2_freq * t + modulation_index
+        carrier_wave = self._generate_waveform(op2_params['waveform'], op2_freq, duration, phase_mod)
+        op2_env = self._opl_envelope(len(carrier_wave), op2_params, duration, release_duration)
+        
+        output = carrier_wave * op2_env * op2_params['level'] * velocity
+        
+        return output[:num_samples]
+    
+    def get_opl_instrument(self, program):
+        """General MIDI Instrument Presets"""
+        
+        # 1. Piano (4op)
+        if 0 <= program <= 7:
+            return self._create_4op_preset(
+                {'multiplier': 0.5, 'attack': 0.005, 'decay': 0.4, 'sustain': 0.15, 'release': 0.5, 'level': 0.5, 'waveform': 'sine'},
+                {'multiplier': 1.0, 'attack': 0.005, 'decay': 0.3, 'sustain': 0.05, 'release': 0.4, 'level': 0.8, 'waveform': 'sine'},
+                {'multiplier': 2.0, 'attack': 0.005, 'decay': 0.5, 'sustain': 0.1, 'release': 0.6, 'level': 0.4, 'waveform': 'half_sine'},
+                {'multiplier': 1.0, 'attack': 0.005, 'decay': 0.7, 'sustain': 0.25, 'release': 0.8, 'level': 1.0, 'waveform': 'half_sine'},
+                algorithm=6
+            )
+        
+        # 2. Organs (4op, Parallel)
+        elif 16 <= program <= 23:
+             return self._create_4op_preset(
+                {'multiplier': 1.0, 'attack': 0.5, 'decay': 0.5, 'sustain': 1.0, 'release': 0.8, 'level': 0.2, 'waveform': 'triangle'},
+                {'multiplier': 2.0, 'attack': 0.5, 'decay': 0.5, 'sustain': 1.0, 'release': 0.8, 'level': 0.2, 'waveform': 'triangle'},
+                {'multiplier': 0.5, 'attack': 0.5, 'decay': 0.5, 'sustain': 1.0, 'release': 0.8, 'level': 0.2, 'waveform': 'sine'},
+                {'multiplier': 1.5, 'attack': 0.5, 'decay': 0.5, 'sustain': 1.0, 'release': 0.8, 'level': 0.4, 'waveform': 'sine'},
+                algorithm=1 
+            )
+
+        # 3. Basses (4op)
+        elif 32 <= program <= 39:
+            return self._create_4op_preset(
+                {'multiplier': 0.5, 'attack': 0.05, 'decay': 0.3, 'sustain': 0.9, 'release': 0.4, 'level': 0.6, 'waveform': 'sawtooth'},
+                {'multiplier': 1.0, 'attack': 0.05, 'decay': 0.35, 'sustain': 0.85, 'release': 0.45, 'level': 0.7, 'waveform': 'sine'},
+                {'multiplier': 2.0, 'attack': 0.03, 'decay': 0.25, 'sustain': 0.6, 'release': 0.35, 'level': 0.3, 'waveform': 'sine'},
+                {'multiplier': 1.0, 'attack': 0.06, 'decay': 0.32, 'sustain': 0.88, 'release': 0.42, 'level': 1.0, 'waveform': 'sawtooth'},
+                algorithm=6
+            )
+
+        # 4. Bells and Percussion (4op, AUTHENTIC BELL TONE - Phase/Frequency)
+        elif program == 9 or program == 120 or (96 <= program <= 103):
+            return self._create_4op_preset(
+                {'multiplier': 0.5, 'attack': 0.001, 'decay': 0.05, 'sustain': 0.0, 'release': 0.5, 'level': 0.4, 'waveform': 'sine'},
+                {'multiplier': 3.4, 'attack': 0.001, 'decay': 0.08, 'sustain': 0.0, 'release': 0.6, 'level': 0.6, 'waveform': 'half_sine'},
+                {'multiplier': 5.1, 'attack': 0.001, 'decay': 0.12, 'sustain': 0.0, 'release': 0.8, 'level': 0.3, 'waveform': 'pulse_sine'},
+                {'multiplier': 1.0, 'attack': 0.001, 'decay': 1.5, 'sustain': 0.0, 'release': 1.2, 'level': 1.0, 'waveform': 'sine'},
+                algorithm=6 
+            )
+
+        # 5. Synthesizers (4op)
+        elif 80 <= program <= 87:
+            return self._create_4op_preset(
+                {'multiplier': 1.5, 'attack': 0.001, 'decay': 0.15, 'sustain': 0.85, 'release': 0.25, 'level': 0.7, 'waveform': 'sine'},
+                {'multiplier': 2.5, 'attack': 0.001, 'decay': 0.2, 'sustain': 0.75, 'release': 0.3, 'level': 0.5, 'waveform': 'saw_pulse'},
+                {'multiplier': 1.0, 'attack': 0.001, 'decay': 0.18, 'sustain': 0.8, 'release': 0.28, 'level': 0.6, 'waveform': 'sine'},
+                {'multiplier': 1.0, 'attack': 0.001, 'decay': 0.25, 'sustain': 0.8, 'release': 0.35, 'level': 1.0, 'waveform': 'saw_pulse'},
+                algorithm=6
+            )
+        
+        # Default - 2-Operator
+        else:
+            return self._create_2op_preset(
+                {'multiplier': 1.0, 'attack': 0.05, 'decay': 0.3, 'sustain': 0.7, 'release': 0.4, 'level': 0.8, 'waveform': 'pulse_sine'},
+                {'multiplier': 1.0, 'attack': 0.05, 'decay': 0.4, 'sustain': 0.6, 'release': 0.5, 'level': 1.0, 'waveform': 'sine'},
+            )
+
+
+class MIDIWAVRecorder:
+    def __init__(self, sample_rate=49716):
+        self.opl = SimpleYMF718Emulator(sample_rate)
+        self.sample_rate = sample_rate
+        
+    def load_midi_file(self, midi_file_path):
+        """Load and parse MIDI file"""
+        try:
+            midi_data = pretty_midi.PrettyMIDI(midi_file_path)
+            return midi_data
+        except Exception as e:
+            print(f"Error loading MIDI file: {e}")
+            return None
+    
+    def _apply_chorus(self, audio, depth_ms=10, rate_hz=0.5, mix=0.2):
+        """Simplified Chorus emulation"""
+        if mix == 0: return audio
+        delay_samples = int((depth_ms / 1000) * self.sample_rate)
+        t = np.linspace(0, len(audio) / self.sample_rate, len(audio), endpoint=False)
+        lfo = np.sin(2 * np.pi * rate_hz * t) * delay_samples * 0.5 
+        output = np.zeros_like(audio)
+        for n in range(len(audio)):
+            current_delay = delay_samples + int(lfo[n])
+            delayed_index = n - current_delay
+            delayed_sample = audio[delayed_index] if delayed_index >= 0 else 0.0
+            output[n] = audio[n] * (1 - mix) + delayed_sample * mix
+        return output
+
+    def _apply_reverb(self, audio, delay_ms=120, decay=0.5, mix=0.15):
+        """Simplified Reverb emulation (reduced mix)"""
+        if mix == 0: return audio
+        delay_samples = int((delay_ms / 1000) * self.sample_rate)
+        delay_line_1 = np.zeros(delay_samples)
+        delay_line_2 = np.zeros(delay_samples)
+        output = np.zeros_like(audio)
+        for n in range(len(audio)):
+            input_signal = audio[n]
+            delayed_1 = delay_line_1[n % delay_samples]
+            delay_line_1[n % delay_samples] = input_signal + delayed_1 * decay
+            delayed_2 = delay_line_2[n % delay_samples]
+            delay_line_2[n % delay_samples] = delayed_1 + delayed_2 * decay * 0.5
+            reverb_out = (delayed_1 + delayed_2) * 0.5
+            output[n] = input_signal * (1 - mix) + reverb_out * mix
+        return output
+
+    def record_midi_to_wav(self, midi_data, output_path):
+        """Synthesize and record MIDI data to a WAV file"""
+        
+        all_notes = []
+        max_end_time = 0.0
+        for instrument in midi_data.instruments:
+            for note in instrument.notes:
+                all_notes.append({
+                    'start': note.start, 'end': note.end, 'pitch': note.pitch, 
+                    'velocity': note.velocity, 'program': instrument.program
+                })
+                if note.end > max_end_time: max_end_time = note.end
+        
+        if not all_notes:
+            print("No notes found in MIDI file for playback.")
+            return
+
+        print(f"Total duration: {max_end_time:.2f} s")
+        total_samples = int((max_end_time + 1.5) * self.sample_rate) 
+        master_output = np.zeros(total_samples, dtype=np.float64)
+        
+        print(f"Synthesizing {len(all_notes)} notes...")
+        
+        for i, note in enumerate(all_notes):
+            if i % 100 == 0 and i > 0:
+                print(f"  Progress: {i}/{len(all_notes)}")
+
+            freq = 440.0 * (2.0 ** ((note['pitch'] - 69) / 12.0))
+            duration = note['end'] - note['start'] 
+            velocity_norm = note['velocity'] / 127.0
+            
+            if duration <= 0: continue
+            
+            instrument = self.opl.get_opl_instrument(note['program'])
+            
+            main_operator_params = instrument.get('op4', instrument.get('op2')) 
+            release_time = main_operator_params.get('release', 0.8) 
+            # Note: Increased synthesis duration to capture release tail.
+            synthesis_duration = duration + release_time * 2 
+            
+            if instrument['type'] == '4op':
+                audio = self.opl.generate_4op_fm(freq, synthesis_duration, instrument, velocity_norm)
+            else:
+                audio = self.opl.generate_2op_fm(freq, synthesis_duration, instrument['op1'], instrument['op2'], velocity_norm)
+            
+            start_sample = int(note['start'] * self.sample_rate)
+            
+            # --- FIX (As discussed previously): The audio already has the envelope applied per operator. 
+            # We don't need to apply the main envelope again.
+            
+            final_audio = audio 
+            
+            if start_sample < total_samples:
+                safe_audio_length = min(len(final_audio), total_samples - start_sample)
+                master_output[start_sample:start_sample + safe_audio_length] += final_audio[:safe_audio_length]
+        
+        # 4. Apply Effects (YMF718/XG Emulation)
+        print("\n⚙️ Applying Chorus and Reverb effects...")
+        master_output = self._apply_chorus(master_output, depth_ms=10, rate_hz=0.5, mix=0.2)
+        master_output = self._apply_reverb(master_output, delay_ms=120, decay=0.5, mix=0.15)
+        
+        # 5. Normalization and WAV saving
+        max_val = np.max(np.abs(master_output))
+        if max_val > 0.001:
+            # Aggressive Soft-Clipping (tanh for OPL sound)
+            master_output = np.tanh(master_output * 0.9) / np.tanh(max_val * 0.9)
+            master_output *= 0.8
+        
+        master_output = (master_output * 32767).astype(np.int16)
+        
+        try:
+            Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+            wavfile.write(output_path, self.sample_rate, master_output)
+            print(f"\n✅ Recording successfully saved to: {output_path}")
+        except Exception as e:
+            print(f"\n❌ Error saving WAV file: {e}")
+
+
+def main():
+    # Path for Termux Android Downloads folder (requires storage setup)
+    OUTPUT_WAV_PATH = "/data/data/com.termux/files/home/storage/downloads/output.wav" 
+    
+    current_dir = Path.cwd()
+    midi_files = sorted(list(current_dir.glob("*.mid")) + list(current_dir.glob("*.midi")))
+    
+    if not midi_files:
+        print("❌ No MIDI files (*.mid, *.midi) found in the current directory.")
+        sys.exit(1)
+        
+    print("====================================")
+    print("🎹 OPPY Project: Available MIDI Files:")
+    print("====================================")
+    for i, path in enumerate(midi_files):
+        print(f"  [{i+1}] {path.name}")
+        
+    while True:
+        try:
+            choice = input("\nEnter file number to synthesize (or q to quit): ")
+            if choice.lower() == 'q':
+                sys.exit(0)
+            
+            index = int(choice) - 1
+            if 0 <= index < len(midi_files):
+                selected_file = midi_files[index]
+                break
+            else:
+                print("Invalid number. Try again.")
+        except ValueError:
+            print("Invalid input. Please enter a number or 'q'.")
+
+    print(f"\nSelected file: **{selected_file.name}**")
+    print(f"OPPY result will be saved to: **{OUTPUT_WAV_PATH}**")
+
+    recorder = MIDIWAVRecorder()
+    midi_data = recorder.load_midi_file(selected_file)
+    
+    if midi_data:
+        recorder.record_midi_to_wav(midi_data, OUTPUT_WAV_PATH)
+
+if __name__ == "__main__":
+    main()
